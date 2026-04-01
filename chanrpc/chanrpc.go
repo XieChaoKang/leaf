@@ -134,6 +134,19 @@ func (s *Server) Exec(ci *CallInfo) {
 	}
 }
 
+// ExecByID executes a registered function directly in current goroutine.
+// It bypasses server queue scheduling and is useful for custom schedulers.
+func (s *Server) ExecByID(id interface{}, args ...interface{}) error {
+	f := s.functions[id]
+	if f == nil {
+		return fmt.Errorf("function id %v: function not registered", id)
+	}
+	return s.exec(&CallInfo{
+		f:    f,
+		args: args,
+	})
+}
+
 // goroutine safe
 func (s *Server) Go(id interface{}, args ...interface{}) {
 	f := s.functions[id]

@@ -7,6 +7,7 @@ import (
 	"github.com/golang/protobuf/proto"
 	"leaf/chanrpc"
 	"leaf/log"
+	"leaf/network/actor"
 	"math"
 	"reflect"
 )
@@ -18,6 +19,9 @@ type Processor struct {
 	littleEndian bool
 	msgInfo      []*MsgInfo
 	msgID        map[reflect.Type]uint16
+	dispatch     *actor.Dispatcher
+	defaultMode      actor.ConsumeMode
+	defaultExtractor actor.PlayerIDExtractor
 }
 
 type MsgInfo struct {
@@ -25,6 +29,9 @@ type MsgInfo struct {
 	msgRouter     *chanrpc.Server
 	msgHandler    MsgHandler
 	msgRawHandler MsgHandler
+	consumeMode   actor.ConsumeMode
+	idExtractor   actor.PlayerIDExtractor
+	hasActorRoute bool
 }
 
 type MsgHandler func([]interface{})
@@ -34,11 +41,48 @@ type MsgRaw struct {
 	msgRawData []byte
 }
 
+type RouteOptions struct {
+	Router      *chanrpc.Server
+	Handler     MsgHandler
+	ConsumeMode actor.ConsumeMode
+	IDExtractor actor.PlayerIDExtractor
+}
+
 func NewProcessor() *Processor {
 	p := new(Processor)
 	p.littleEndian = false
 	p.msgID = make(map[reflect.Type]uint16)
 	return p
+}
+
+// RegisterWithRoute registers message and binds route options in one call.
+func (p *Processor) RegisterWithRoute(msg proto.Message, opts RouteOptions) uint16 {
+	id := p.Register(msg)
+	if opts.Router != nil {
+		p.SetRouter(msg, opts.Router)
+	}
+	if opts.Handler != nil {
+		p.SetHandler(msg, opts.Handler)
+	}
+	if opts.IDExtractor == nil {
+		opts.IDExtractor = actor.DefaultPlayerIDExtractor
+	}
+	p.SetActorRoute(msg, opts.ConsumeMode, opts.IDExtractor)
+	return id
+}
+
+// EnableActorRouting enables player-id shard routing.
+func (p *Processor) EnableActorRouting(opts actor.Options) {
+	p.dispatch = actor.NewDispatcher(opts)
+	p.defaultMode = actor.ConsumeSync
+	p.defaultExtractor = actor.DefaultPlayerIDExtractor
+}
+
+// SetDefaultActorRoute sets default consume mode and extractor for messages
+// that do not explicitly call SetActorRoute.
+func (p *Processor) SetDefaultActorRoute(mode actor.ConsumeMode, extractor actor.PlayerIDExtractor) {
+	p.defaultMode = mode
+	p.defaultExtractor = extractor
 }
 
 // It's dangerous to call the method on routing or marshaling (unmarshaling)
@@ -98,6 +142,18 @@ func (p *Processor) SetRawHandler(id uint16, msgRawHandler MsgHandler) {
 	p.msgInfo[id].msgRawHandler = msgRawHandler
 }
 
+// SetActorRoute sets consume mode and player-id extractor for message routing.
+func (p *Processor) SetActorRoute(msg proto.Message, mode actor.ConsumeMode, extractor actor.PlayerIDExtractor) {
+	msgType := reflect.TypeOf(msg)
+	id, ok := p.msgID[msgType]
+	if !ok {
+		log.Fatal("message %s not registered", msgType)
+	}
+	p.msgInfo[id].consumeMode = mode
+	p.msgInfo[id].idExtractor = extractor
+	p.msgInfo[id].hasActorRoute = true
+}
+
 // goroutine safe
 func (p *Processor) Route(msg interface{}, userData interface{}) error {
 	// raw
@@ -120,12 +176,52 @@ func (p *Processor) Route(msg interface{}, userData interface{}) error {
 	}
 	i := p.msgInfo[id]
 	if i.msgHandler != nil {
-		i.msgHandler([]interface{}{msg, userData})
+		routed, err := p.routeByActor(i, msg, userData, func() {
+			i.msgHandler([]interface{}{msg, userData})
+		})
+		if err != nil {
+			return err
+		}
+		if !routed {
+			i.msgHandler([]interface{}{msg, userData})
+		}
 	}
 	if i.msgRouter != nil {
-		i.msgRouter.Go(msgType, msg, userData)
+		routed, err := p.routeByActor(i, msg, userData, func() {
+			if execErr := i.msgRouter.ExecByID(msgType, msg, userData); execErr != nil {
+				log.Error("actor direct route exec failed: %v", execErr)
+			}
+		})
+		if err != nil {
+			return err
+		}
+		if !routed {
+			i.msgRouter.Go(msgType, msg, userData)
+		}
 	}
 	return nil
+}
+
+func (p *Processor) routeByActor(i *MsgInfo, msg interface{}, userData interface{}, task func()) (bool, error) {
+	if p.dispatch == nil {
+		return false, nil
+	}
+	extractor := i.idExtractor
+	mode := p.defaultMode
+	if i.hasActorRoute {
+		mode = i.consumeMode
+	}
+	if extractor == nil {
+		extractor = p.defaultExtractor
+	}
+	if extractor == nil {
+		return false, nil
+	}
+	playerID, ok := extractor(msg, userData)
+	if !ok {
+		return false, nil
+	}
+	return true, p.dispatch.Dispatch(playerID, mode, task)
 }
 
 // goroutine safe
